@@ -40,3 +40,13 @@ async def test_database_pruning_and_tasks(tmp_path: Path) -> None:
         assert stats.messages_count == 3
         assert stats.pending_tasks_count == 0
         assert stats.db_size_bytes > 0
+
+
+@pytest.mark.asyncio
+async def test_session_lease_exclusivity(tmp_path: Path) -> None:
+    db_file = tmp_path / "lease.db"
+    async with Database(db_file) as db:
+        assert await db.try_acquire_session_lease("inst-a", ttl_seconds=30) is True
+        assert await db.try_acquire_session_lease("inst-b", ttl_seconds=30) is False
+        await db.release_session_lease("inst-a")
+        assert await db.try_acquire_session_lease("inst-b", ttl_seconds=30) is True

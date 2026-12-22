@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+import time
 from typing import Any
 import aiosqlite
 import psycopg
@@ -527,6 +528,30 @@ class Database:
             (task_id,),
         )
         return affected > 0
+
+    async def try_acquire_session_lease(
+        self,
+        owner_id: str,
+        ttl_seconds: int = 30,
+    ) -> bool:
+        """Claim exclusive Telegram session lease so two instances never overlap."""
+        now = int(time.time())
+        new_val = f"{owner_id}|{now + ttl_seconds}"
+        current = await self.get_setting("telegram_session_lease", "")
+        if current and "|" in current:
+            holder, exp_raw = current.split("|", 1)
+            if holder != owner_id and exp_raw.isdigit() and int(exp_raw) > now:
+                return False
+
+        await self.set_setting("telegram_session_lease", new_val)
+        confirmed = await self.get_setting("telegram_session_lease", "")
+        return confirmed.startswith(f"{owner_id}|")
+
+    async def release_session_lease(self, owner_id: str) -> None:
+        """Release the Telegram session lease if currently held by `owner_id`."""
+        current = await self.get_setting("telegram_session_lease", "")
+        if current and current.startswith(f"{owner_id}|"):
+            await self.set_setting("telegram_session_lease", "")
 
     async def vacuum(self) -> None:
         """Reclaim unused storage space on SQLite or refresh planner stats on PostgreSQL."""

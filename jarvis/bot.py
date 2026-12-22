@@ -6,9 +6,11 @@ import asyncio
 from collections import defaultdict
 import logging
 from pathlib import Path
+import signal
 from typing import Any
+import uuid
 from telethon import TelegramClient, events, functions
-from telethon.errors import FloodWaitError, SessionPasswordNeededError
+from telethon.errors import AuthKeyDuplicatedError, FloodWaitError, SessionPasswordNeededError
 from telethon.sessions import StringSession
 
 from jarvis.ai_service import AIService
@@ -88,71 +90,150 @@ class JarvisBot:
         self.voice = voice
         self.client = client
         self.me_id: int | None = None
+        self._instance_id = uuid.uuid4().hex[:12]
+        self._stop_event = asyncio.Event()
         self._chat_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 
+    def _build_client(self, session_str: str = "") -> TelegramClient:
+        """Create a configured Telethon client instance."""
+        client_kwargs = {
+            "connection_retries": None,
+            "retry_delay": 5,
+            "timeout": 20,
+            "auto_reconnect": True,
+            "device_model": "Jarvis Assistant",
+            "system_version": "Cloud/PC",
+            "app_version": "1.0.0",
+        }
+        if self.db.is_postgres:
+            return TelegramClient(
+                StringSession(session_str),
+                self.settings.api_id,
+                self.settings.api_hash,
+                **client_kwargs,
+            )
+        return TelegramClient(
+            str(self.settings.session_path),
+            self.settings.api_id,
+            self.settings.api_hash,
+            **client_kwargs,
+        )
+
+    def _install_signal_handlers(self) -> None:
+        """Ensure SIGTERM/SIGINT triggers clean Telegram disconnect and lease release."""
+        loop = asyncio.get_running_loop()
+
+        def _request_stop() -> None:
+            self._stop_event.set()
+            if self.client is not None and self.client.is_connected():
+                loop.create_task(self.client.disconnect())
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, _request_stop)
+            except NotImplementedError:
+                pass
+
+    async def _lease_heartbeat_loop(self) -> None:
+        """Keep our exclusive Telegram session lease alive while running."""
+        while not self._stop_event.is_set():
+            try:
+                await self.db.try_acquire_session_lease(self._instance_id, ttl_seconds=30)
+            except Exception as exc:
+                logger.warning("Session lease renewal failed: %s", exc)
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=10.0)
+            except asyncio.TimeoutError:
+                continue
+
     async def start(self) -> None:
-        """Connect DB, authenticate Telegram client, register handlers, and run forever."""
+        """Connect DB, acquire exclusive session lease, authenticate Telegram, and run."""
         self.settings.ensure_directories()
         self._purge_temp_dir()
         await self.db.connect()
+        self._install_signal_handlers()
 
-        if self.client is None:
-            client_kwargs = {
-                "connection_retries": None,
-                "retry_delay": 5,
-                "timeout": 20,
-                "auto_reconnect": True,
-                "device_model": "Jarvis Assistant PC",
-                "system_version": "Windows",
-                "app_version": "1.0.0",
-            }
-            if self.db.is_postgres:
-                saved_session = await self.db.get_setting("telegram_session", "")
-                self.client = TelegramClient(
-                    StringSession(saved_session or ""),
-                    self.settings.api_id,
-                    self.settings.api_hash,
-                    **client_kwargs,
-                )
-            else:
-                self.client = TelegramClient(
-                    str(self.settings.session_path),
-                    self.settings.api_id,
-                    self.settings.api_hash,
-                    **client_kwargs,
-                )
-
-        print("🔐 Telegramga ulanilmoqda...", flush=True)
-        await self._ensure_authorized()
-
-        if self.db.is_postgres and isinstance(self.client.session, StringSession):
-            await self.db.set_setting("telegram_session", self.client.session.save())
-
-        me = await self.client.get_me()
-        self.me_id = int(me.id)
-        print(f"✅ Jarvis ishga tushdi: {resolve_sender_name(me, self.me_id)[0]} (ID: {self.me_id})", flush=True)
-
-        self.client.add_event_handler(self._on_new_message, events.NewMessage())
-        logger.info("Jarvis userbot started as %s (id=%s)", resolve_sender_name(me, self.me_id)[0], self.me_id)
-
+        lease_task: asyncio.Task[None] | None = None
         try:
-            while True:
+            if self.db.is_postgres:
+                while not self._stop_event.is_set():
+                    if await self.db.try_acquire_session_lease(self._instance_id, ttl_seconds=30):
+                        break
+                    logger.info("Waiting for previous instance to release Telegram session lease...")
+                    await asyncio.sleep(3)
+
+                if self._stop_event.is_set():
+                    return
+                lease_task = asyncio.create_task(self._lease_heartbeat_loop())
+
+            if self.client is None:
+                saved_session = ""
+                if self.db.is_postgres:
+                    saved_session = (await self.db.get_setting("telegram_session", "")) or ""
+                self.client = self._build_client(saved_session)
+
+            print("🔐 Telegramga ulanilmoqda...", flush=True)
+            await self._ensure_authorized()
+
+            if self.db.is_postgres and isinstance(self.client.session, StringSession):
+                await self.db.set_setting("telegram_session", self.client.session.save())
+
+            me = await self.client.get_me()
+            self.me_id = int(me.id)
+            print(f"✅ Jarvis ishga tushdi: {resolve_sender_name(me, self.me_id)[0]} (ID: {self.me_id})", flush=True)
+
+            self.client.add_event_handler(self._on_new_message, events.NewMessage())
+            logger.info("Jarvis userbot started as %s (id=%s)", resolve_sender_name(me, self.me_id)[0], self.me_id)
+
+            while not self._stop_event.is_set():
                 try:
                     if not self.client.is_connected():
                         await self.client.connect()
                     await self.client.run_until_disconnected()
                     break
                 except (ConnectionError, OSError, asyncio.TimeoutError) as exc:
+                    if self._stop_event.is_set():
+                        break
                     logger.warning("Telegram connection interrupted (%s); reconnecting in 5s...", exc)
                     await asyncio.sleep(5)
         finally:
+            self._stop_event.set()
+            if lease_task is not None:
+                lease_task.cancel()
+                try:
+                    await lease_task
+                except asyncio.CancelledError:
+                    pass
+            if self.client is not None and self.client.is_connected():
+                try:
+                    await self.client.disconnect()
+                except Exception:
+                    pass
+            if self.db.is_postgres:
+                try:
+                    await self.db.release_session_lease(self._instance_id)
+                except Exception:
+                    pass
             await self.db.close()
 
     async def _ensure_authorized(self) -> None:
         """Connect Telegram client and guide interactive login with delivery-channel info."""
         assert self.client is not None
-        await self.client.connect()
-        if await self.client.is_user_authorized():
+        try:
+            await self.client.connect()
+            authorized = await self.client.is_user_authorized()
+        except AuthKeyDuplicatedError:
+            logger.warning("Saved Telegram session was invalidated (AuthKeyDuplicatedError); resetting session.")
+            await self.client.disconnect()
+            if self.db.is_postgres:
+                await self.db.set_setting("telegram_session", "")
+                self.client = self._build_client("")
+                await self.client.connect()
+                authorized = await self.client.is_user_authorized()
+            else:
+                raise
+
+        if authorized:
             return
 
         phone = self.settings.phone_number
