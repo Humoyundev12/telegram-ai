@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 import mimetypes
 from pathlib import Path
@@ -9,6 +10,7 @@ import re
 from typing import Any, Sequence
 
 from google import genai
+from google.genai import errors as genai_errors
 from google.genai import types as genai_types
 from groq import AsyncGroq
 
@@ -105,6 +107,31 @@ class AIService:
         else:
             raise ValueError(f"Unsupported AI provider: {provider!r}")
 
+    async def _generate_gemini_with_retry(
+        self,
+        *,
+        contents: Any,
+        config: genai_types.GenerateContentConfig,
+        attempts: int = 3,
+    ) -> Any:
+        """Call Gemini generate_content with brief retries on transient 503/429 spikes."""
+        last_exc: Exception | None = None
+        for attempt in range(1, attempts + 1):
+            try:
+                return await self._gemini_client.aio.models.generate_content(
+                    model=self.gemini_model,
+                    contents=contents,
+                    config=config,
+                )
+            except genai_errors.APIError as exc:
+                last_exc = exc
+                status_code = getattr(exc, "code", None)
+                if status_code not in {429, 500, 503, 504} or attempt == attempts:
+                    raise
+                await asyncio.sleep(2 * attempt)
+        assert last_exc is not None
+        raise last_exc
+
     async def transcribe_audio(self, audio_path: Path, language: str | None = None) -> str:
         """Transcribe a Telegram voice, audio, or video-note file into text."""
         if not audio_path.exists():
@@ -120,8 +147,7 @@ class AIService:
             if language:
                 prompt += f" Asosiy til: {language}."
 
-            response = await self._gemini_client.aio.models.generate_content(
-                model=self.gemini_model,
+            response = await self._generate_gemini_with_retry(
                 contents=[
                     genai_types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
                     prompt,
@@ -186,8 +212,7 @@ class AIService:
                 )
                 for turn in normalized_history
             ]
-            response = await self._gemini_client.aio.models.generate_content(
-                model=self.gemini_model,
+            response = await self._generate_gemini_with_retry(
                 contents=contents,
                 config=genai_types.GenerateContentConfig(
                     system_instruction=system_instruction,
