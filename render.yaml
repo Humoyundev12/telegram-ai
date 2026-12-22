@@ -1,0 +1,35 @@
+services:
+  - type: web
+    name: jarvis-telegram-ai
+    runtime: python
+    plan: free
+    region: frankfurt
+    branch: main
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -u main.py
+    healthCheckPath: /healthz
+    envVars:
+      - key: TELEGRAM_API_ID
+        sync: false
+      - key: TELEGRAM_API_HASH
+        sync: false
+      - key: TELEGRAM_PHONE
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: AI_PROVIDER
+        value: gemini
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: OWNER_NAME
+        value: Humoyun
+      - key: AUTO_REPLY_ENABLED
+        value: "true"
+      - key: REPLY_IN_GROUPS
+        value: "false"
+      - key: VOICE_REPLY_MODE
+        value: mirror
+      - key: MAX_HISTORY_MESSAGES
+        value: "20"
