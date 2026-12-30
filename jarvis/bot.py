@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import defaultdict
 import logging
+import os
 from pathlib import Path
 import signal
 from typing import Any
@@ -155,6 +156,24 @@ class JarvisBot:
 
         lease_task: asyncio.Task[None] | None = None
         try:
+            saved_session = ""
+            if self.db.is_postgres:
+                saved_session = (await self.db.get_setting("telegram_session", "")) or ""
+                if not saved_session and os.getenv("RENDER", "").lower() == "true":
+                    logger.warning(
+                        "No Telegram session in DB yet; waiting for login_session.py to save one..."
+                    )
+                    print(
+                        "⏳ Telegram sessiyasi kutilmoqda (lokal kompyuterda login_session.py ni bajaring)...",
+                        flush=True,
+                    )
+                    while not self._stop_event.is_set() and not saved_session:
+                        await asyncio.sleep(5)
+                        saved_session = (await self.db.get_setting("telegram_session", "")) or ""
+
+            if self._stop_event.is_set():
+                return
+
             if self.db.is_postgres:
                 while not self._stop_event.is_set():
                     if await self.db.try_acquire_session_lease(self._instance_id, ttl_seconds=30):
@@ -167,9 +186,6 @@ class JarvisBot:
                 lease_task = asyncio.create_task(self._lease_heartbeat_loop())
 
             if self.client is None:
-                saved_session = ""
-                if self.db.is_postgres:
-                    saved_session = (await self.db.get_setting("telegram_session", "")) or ""
                 self.client = self._build_client(saved_session)
 
             print("🔐 Telegramga ulanilmoqda...", flush=True)
@@ -236,9 +252,19 @@ class JarvisBot:
         if authorized:
             return
 
+        if self.db.is_postgres and os.getenv("RENDER", "").lower() == "true":
+            await self._wait_for_db_session()
+            return
+
         phone = self.settings.phone_number
-        while not phone:
-            phone = (await asyncio.to_thread(input, "Telefon raqamingiz (+998...): ")).strip()
+        try:
+            while not phone:
+                phone = (await asyncio.to_thread(input, "Telefon raqamingiz (+998...): ")).strip()
+        except EOFError:
+            if self.db.is_postgres:
+                await self._wait_for_db_session()
+                return
+            raise
 
         try:
             sent = await self.client.send_code_request(phone)
@@ -258,27 +284,48 @@ class JarvisBot:
         print(f"📨 Kod yuborildi ({code_type}): {channel_hint}", flush=True)
         logger.info("Verification code sent via %s", code_type)
 
-        while True:
-            raw = (
-                await asyncio.to_thread(
-                    input,
-                    "Please enter the code you received (or 'resend'): ",
-                )
-            ).strip()
-            if raw.lower() == "resend":
-                sent = await self.client(functions.auth.ResendCodeRequest(phone, sent.phone_code_hash))
-                next_type = type(sent.type).__name__
-                print(f"🔁 Kod qayta yuborildi ({next_type}).", flush=True)
-                continue
-            if not raw:
-                continue
-            try:
-                await self.client.sign_in(phone=phone, code=raw, phone_code_hash=sent.phone_code_hash)
-                break
-            except SessionPasswordNeededError:
-                password = (await asyncio.to_thread(input, "2FA parolingizni kiriting: ")).strip()
-                await self.client.sign_in(password=password)
-                break
+        try:
+            while True:
+                raw = (
+                    await asyncio.to_thread(
+                        input,
+                        "Please enter the code you received (or 'resend'): ",
+                    )
+                ).strip()
+                if raw.lower() == "resend":
+                    sent = await self.client(functions.auth.ResendCodeRequest(phone, sent.phone_code_hash))
+                    next_type = type(sent.type).__name__
+                    print(f"🔁 Kod qayta yuborildi ({next_type}).", flush=True)
+                    continue
+                if not raw:
+                    continue
+                try:
+                    await self.client.sign_in(phone=phone, code=raw, phone_code_hash=sent.phone_code_hash)
+                    break
+                except SessionPasswordNeededError:
+                    password = (await asyncio.to_thread(input, "2FA parolingizni kiriting: ")).strip()
+                    await self.client.sign_in(password=password)
+                    break
+        except EOFError:
+            if self.db.is_postgres:
+                await self._wait_for_db_session()
+                return
+            raise
+
+    async def _wait_for_db_session(self) -> None:
+        """Poll Neon DB until an authorized session string is saved externally."""
+        logger.warning("Non-interactive environment: waiting for telegram_session in DB...")
+        if self.client is not None and self.client.is_connected():
+            await self.client.disconnect()
+        while not self._stop_event.is_set():
+            saved = (await self.db.get_setting("telegram_session", "")) or ""
+            if saved:
+                self.client = self._build_client(saved)
+                await self.client.connect()
+                if await self.client.is_user_authorized():
+                    return
+                await self.client.disconnect()
+            await asyncio.sleep(5)
 
     def _purge_temp_dir(self) -> int:
         """Delete any leftover temporary media files to keep disk usage minimal."""

@@ -6,7 +6,7 @@ import asyncio
 import sys
 
 from telethon import TelegramClient, functions
-from telethon.errors import SessionPasswordNeededError
+from telethon.errors import PhoneCodeExpiredError, PhoneCodeInvalidError, SessionPasswordNeededError
 from telethon.sessions import StringSession
 
 from jarvis.config import Settings
@@ -44,6 +44,11 @@ async def refresh_session() -> None:
                 try:
                     await client.sign_in(phone=phone, code=code, phone_code_hash=sent.phone_code_hash)
                     break
+                except PhoneCodeInvalidError:
+                    print("❌ Kod noto'g'ri, qayta tekshirib kiriting (yoki 'resend' yozing):", flush=True)
+                except PhoneCodeExpiredError:
+                    sent = await client.send_code_request(phone)
+                    print(f"⏰ Eski kod eskirgan, yangi kod yuborildi ({type(sent.type).__name__}).", flush=True)
                 except SessionPasswordNeededError:
                     pwd = input("2FA parolingizni kiriting: ").strip()
                     await client.sign_in(password=pwd)
